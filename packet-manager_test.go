@@ -109,7 +109,7 @@ func TestPacketManager(t *testing.T) {
 
 		for _, p := range table {
 			pkt := <-sender.sent
-			id := pkt.(orderedResponse).id()
+			id := pkt.(fakepacket).id()
 			assert.Equal(t, id, p.in.id())
 		}
 	}

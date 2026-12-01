@@ -17,6 +17,7 @@ type (
 		alloc    *allocator
 
 		recvHeader [4]byte
+		sendHeader [64]byte
 		closeOnce  sync.Once
 		sync.Mutex
 	}
@@ -59,6 +60,11 @@ func (c *conn) recvPacket(orderID uint32) (fxp, []byte, error) {
 func (c *conn) sendPacket(m encoding.BinaryMarshaler) error {
 	c.Lock()
 	defer c.Unlock()
+
+	if p, ok := m.(packetAppender); ok {
+		header, payload := p.appendPacket(c.sendHeader[:4])
+		return writePacket(c, header, payload)
+	}
 
 	return sendPacket(c, m)
 }

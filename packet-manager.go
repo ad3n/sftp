@@ -10,14 +10,14 @@ import (
 type (
 	packetManager struct {
 		sender    packetSender
-		requests  chan orderedPacket
-		responses chan orderedPacket
+		requests  chan orderedRequest
+		responses chan orderedResponse
 		fini      chan struct{}
 		working   *sync.WaitGroup
 
 		alloc       *allocator
-		incoming    orderedPackets
-		outgoing    orderedPackets
+		incoming    []orderedRequest
+		outgoing    []orderedResponse
 		packetCount uint32
 	}
 
@@ -34,22 +34,15 @@ type (
 		responsePacket
 		orderid uint32
 	}
-
-	orderedPacket interface {
-		id() uint32
-		orderID() uint32
-	}
-
-	orderedPackets []orderedPacket
 )
 
 func newPktMgr(sender packetSender) *packetManager {
 	s := &packetManager{
-		requests:  make(chan orderedPacket, SftpServerWorkerCount),
-		responses: make(chan orderedPacket, SftpServerWorkerCount),
+		requests:  make(chan orderedRequest, SftpServerWorkerCount),
+		responses: make(chan orderedResponse, SftpServerWorkerCount),
 		fini:      make(chan struct{}),
-		incoming:  make([]orderedPacket, 0, SftpServerWorkerCount),
-		outgoing:  make([]orderedPacket, 0, SftpServerWorkerCount),
+		incoming:  make([]orderedRequest, 0, SftpServerWorkerCount),
+		outgoing:  make([]orderedResponse, 0, SftpServerWorkerCount),
 		sender:    sender,
 		working:   &sync.WaitGroup{},
 	}
@@ -77,10 +70,12 @@ func (s *packetManager) newOrderedResponse(p responsePacket, id uint32,
 }
 func (p orderedResponse) orderID() uint32 { return p.orderid }
 
-func (o orderedPackets) Sort() {
-	slices.SortFunc(o, func(a, b orderedPacket) int {
-		return cmp.Compare(a.orderID(), b.orderID())
-	})
+func compareRequestOrder(a, b orderedRequest) int {
+	return cmp.Compare(a.orderid, b.orderid)
+}
+
+func compareResponseOrder(a, b orderedResponse) int {
+	return cmp.Compare(a.orderid, b.orderid)
 }
 
 func (s *packetManager) incomingPacket(pkt orderedRequest) {
@@ -140,11 +135,11 @@ func (s *packetManager) controller() {
 		case pkt := <-s.requests:
 			debug("incoming id (oid): %v (%v)", pkt.id(), pkt.orderID())
 			s.incoming = append(s.incoming, pkt)
-			s.incoming.Sort()
+			slices.SortFunc(s.incoming, compareRequestOrder)
 		case pkt := <-s.responses:
 			debug("outgoing id (oid): %v (%v)", pkt.id(), pkt.orderID())
 			s.outgoing = append(s.outgoing, pkt)
-			s.outgoing.Sort()
+			slices.SortFunc(s.outgoing, compareResponseOrder)
 		case <-s.fini:
 			return
 		}
@@ -169,16 +164,16 @@ func (s *packetManager) maybeSendPackets() {
 		}
 
 		debug("Sending packet: %v", out.id())
-		s.sender.sendPacket(out.(encoding.BinaryMarshaler))
+		s.sender.sendPacket(out.responsePacket)
 		if s.alloc != nil {
 			s.alloc.ReleasePages(in.orderID())
 		}
 
 		copy(s.incoming, s.incoming[1:])
-		s.incoming[len(s.incoming)-1] = nil
+		s.incoming[len(s.incoming)-1] = orderedRequest{}
 		s.incoming = s.incoming[:len(s.incoming)-1]
 		copy(s.outgoing, s.outgoing[1:])
-		s.outgoing[len(s.outgoing)-1] = nil
+		s.outgoing[len(s.outgoing)-1] = orderedResponse{}
 		s.outgoing = s.outgoing[:len(s.outgoing)-1]
 	}
 }

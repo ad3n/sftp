@@ -21,7 +21,10 @@ import (
 	"github.com/ad3n/sftp/internal/encoding/ssh/filexfer/openssh"
 )
 
-const sftpProtocolVersion = 3
+const (
+	sftpProtocolVersion          = 3
+	defaultMaxConcurrentRequests = 64
+)
 
 var (
 	ErrInternalInconsistency = errors.New("internal inconsistency")
@@ -38,6 +41,9 @@ type (
 		handles map[string]struct{}
 
 		ext map[string]string
+
+		readPackets  packetPool[sshFxpReadPacket]
+		writePackets packetPool[sshFxpWritePacket]
 
 		clientConn
 
@@ -200,7 +206,7 @@ func newClientPipe(rd, stderr io.Reader, wr io.WriteCloser, wait func() error, o
 		handles: make(map[string]struct{}),
 
 		maxPacket:             1 << 15,
-		maxConcurrentRequests: 64,
+		maxConcurrentRequests: defaultMaxConcurrentRequests,
 	}
 
 	for _, opt := range opts {
@@ -211,6 +217,9 @@ func newClientPipe(rd, stderr io.Reader, wr io.WriteCloser, wait func() error, o
 	}
 
 	c.resPool = newResChanPool(c.maxConcurrentRequests)
+	packetPoolSize := min(c.maxConcurrentRequests, defaultMaxConcurrentRequests)
+	c.readPackets = make(packetPool[sshFxpReadPacket], packetPoolSize)
+	c.writePackets = make(packetPool[sshFxpWritePacket], packetPoolSize)
 
 	if stderr != nil {
 		wr := io.Discard
@@ -1098,12 +1107,14 @@ func (f *File) Read(b []byte) (int, error) {
 func (f *File) readChunkAt(ch chan result, b []byte, off int64) (n int, err error) {
 	for err == nil && n < len(b) {
 		id := f.c.nextID()
-		typ, data, err := f.c.sendPacket(context.Background(), ch, &sshFxpReadPacket{
+		packet := f.c.readPackets.Get(sshFxpReadPacket{
 			ID:     id,
 			Handle: f.handle,
 			Offset: uint64(off) + uint64(n),
 			Len:    uint32(len(b) - n),
 		})
+		typ, data, err := f.c.sendPacket(context.Background(), ch, packet)
+		f.c.readPackets.Put(packet)
 		if err != nil {
 			return n, err
 		}
@@ -1204,12 +1215,14 @@ func (f *File) readAt(b []byte, off int64) (int, error) {
 			id := f.c.nextID()
 			res := f.c.resPool.Get()
 
-			f.c.dispatchRequest(res, &sshFxpReadPacket{
+			packet := f.c.readPackets.Get(sshFxpReadPacket{
 				ID:     id,
 				Handle: f.handle,
 				Offset: uint64(offset),
 				Len:    uint32(len(rb)),
 			})
+			f.c.dispatchRequest(res, packet)
+			f.c.readPackets.Put(packet)
 
 			select {
 			case workCh <- work{id, res, rb, offset}:
@@ -1414,12 +1427,14 @@ func (f *File) WriteTo(w io.Writer) (written int64, err error) {
 				next: next,
 			}
 
-			f.c.dispatchRequest(res, &sshFxpReadPacket{
+			packet := f.c.readPackets.Get(sshFxpReadPacket{
 				ID:     id,
 				Handle: f.handle,
 				Offset: uint64(off),
 				Len:    uint32(chunkSize),
 			})
+			f.c.dispatchRequest(res, packet)
+			f.c.readPackets.Put(packet)
 
 			select {
 			case readCh <- readWork:
@@ -1544,13 +1559,15 @@ func (f *File) Write(b []byte) (int, error) {
 }
 
 func (f *File) writeChunkAt(ch chan result, b []byte, off int64) (int, error) {
-	typ, data, err := f.c.sendPacket(context.Background(), ch, &sshFxpWritePacket{
+	packet := f.c.writePackets.Get(sshFxpWritePacket{
 		ID:     f.c.nextID(),
 		Handle: f.handle,
 		Offset: uint64(off),
 		Length: uint32(len(b)),
 		Data:   b,
 	})
+	typ, data, err := f.c.sendPacket(context.Background(), ch, packet)
+	f.c.writePackets.Put(packet)
 	if err != nil {
 		return 0, err
 	}
@@ -1606,13 +1623,15 @@ func (f *File) writeAtConcurrent(b []byte, off int64) (int, error) {
 			res := f.c.resPool.Get()
 			off := off + int64(read)
 
-			f.c.dispatchRequest(res, &sshFxpWritePacket{
+			packet := f.c.writePackets.Get(sshFxpWritePacket{
 				ID:     id,
 				Handle: f.handle,
 				Offset: uint64(off),
 				Length: uint32(len(wb)),
 				Data:   wb,
 			})
+			f.c.dispatchRequest(res, packet)
+			f.c.writePackets.Put(packet)
 
 			select {
 			case workCh <- work{id, res, off}:
@@ -1773,13 +1792,15 @@ func (f *File) readFromWithConcurrency(r io.Reader, concurrency int) (read int64
 				id := f.c.nextID()
 				res := f.c.resPool.Get()
 
-				f.c.dispatchRequest(res, &sshFxpWritePacket{
+				packet := f.c.writePackets.Get(sshFxpWritePacket{
 					ID:     id,
 					Handle: f.handle,
 					Offset: uint64(off),
 					Length: uint32(n),
 					Data:   b[:n],
 				})
+				f.c.dispatchRequest(res, packet)
+				f.c.writePackets.Put(packet)
 
 				select {
 				case workCh <- work{id, res, off}:

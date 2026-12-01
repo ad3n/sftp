@@ -37,6 +37,10 @@ type (
 		marshalPacket() (header, payload []byte, err error)
 	}
 
+	packetAppender interface {
+		appendPacket(header []byte) (packetHeader, payload []byte)
+	}
+
 	extensionPair struct {
 		Name string
 		Data string
@@ -256,11 +260,11 @@ type (
 )
 
 func marshalUint32(b []byte, v uint32) []byte {
-	return append(b, byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
+	return binary.BigEndian.AppendUint32(b, v)
 }
 
 func marshalUint64(b []byte, v uint64) []byte {
-	return marshalUint32(marshalUint32(b, uint32(v>>32)), uint32(v))
+	return binary.BigEndian.AppendUint64(b, v)
 }
 
 func marshalString(b []byte, v string) []byte {
@@ -350,8 +354,7 @@ func marshal(b []byte, v any) []byte {
 }
 
 func unmarshalUint32(b []byte) (uint32, []byte) {
-	v := uint32(b[3]) | uint32(b[2])<<8 | uint32(b[1])<<16 | uint32(b[0])<<24
-	return v, b[4:]
+	return binary.BigEndian.Uint32(b), b[4:]
 }
 
 func unmarshalUint32Safe(b []byte) (uint32, []byte, error) {
@@ -365,9 +368,7 @@ func unmarshalUint32Safe(b []byte) (uint32, []byte, error) {
 }
 
 func unmarshalUint64(b []byte) (uint64, []byte) {
-	h, b := unmarshalUint32(b)
-	l, b := unmarshalUint32(b)
-	return uint64(h)<<32 | uint64(l), b
+	return binary.BigEndian.Uint64(b), b[8:]
 }
 
 func unmarshalUint64Safe(b []byte) (uint64, []byte, error) {
@@ -565,6 +566,10 @@ func sendPacket(w io.Writer, m encoding.BinaryMarshaler) error {
 		return fmt.Errorf("binary marshaller failed: %w", err)
 	}
 
+	return writePacket(w, header, payload)
+}
+
+func writePacket(w io.Writer, header, payload []byte) error {
 	length := len(header) + len(payload) - 4
 	switch {
 	case debugDumpTxPacketBytes:
@@ -1027,7 +1032,11 @@ func (p *sshFxpReadPacket) MarshalBinary() ([]byte, error) {
 		4 + len(p.Handle) +
 		8 + 4
 
-	b := make([]byte, 4, l)
+	b, _ := p.appendPacket(make([]byte, 4, l))
+	return b, nil
+}
+
+func (p *sshFxpReadPacket) appendPacket(b []byte) ([]byte, []byte) {
 	b = append(b, sshFxpRead)
 	b = marshalUint32(b, p.ID)
 	b = marshalString(b, p.Handle)
@@ -1135,14 +1144,18 @@ func (p *sshFxpWritePacket) marshalPacket() ([]byte, []byte, error) {
 		8 +
 		4
 
-	b := make([]byte, 4, l)
+	b, payload := p.appendPacket(make([]byte, 4, l))
+	return b, payload, nil
+}
+
+func (p *sshFxpWritePacket) appendPacket(b []byte) ([]byte, []byte) {
 	b = append(b, sshFxpWrite)
 	b = marshalUint32(b, p.ID)
 	b = marshalString(b, p.Handle)
 	b = marshalUint64(b, p.Offset)
 	b = marshalUint32(b, p.Length)
 
-	return b, p.Data, nil
+	return b, p.Data
 }
 
 func (p *sshFxpWritePacket) MarshalBinary() ([]byte, error) {
@@ -1362,7 +1375,11 @@ func (p *sshFxpStatusPacket) MarshalBinary() ([]byte, error) {
 		4 + len(p.StatusError.msg) +
 		4 + len(p.StatusError.lang)
 
-	b := make([]byte, 4, l)
+	b, _ := p.appendPacket(make([]byte, 4, l))
+	return b, nil
+}
+
+func (p *sshFxpStatusPacket) appendPacket(b []byte) ([]byte, []byte) {
 	b = append(b, sshFxpStatus)
 	b = marshalUint32(b, p.ID)
 	b = marshalStatus(b, p.StatusError)
@@ -1371,15 +1388,16 @@ func (p *sshFxpStatusPacket) MarshalBinary() ([]byte, error) {
 }
 
 func (p *sshFxpDataPacket) marshalPacket() ([]byte, []byte, error) {
-	l := 4 + 1 + 4 +
-		4
+	b, payload := p.appendPacket(make([]byte, 4, dataHeaderLen))
+	return b, payload, nil
+}
 
-	b := make([]byte, 4, l)
+func (p *sshFxpDataPacket) appendPacket(b []byte) ([]byte, []byte) {
 	b = append(b, sshFxpData)
 	b = marshalUint32(b, p.ID)
 	b = marshalUint32(b, p.Length)
 
-	return b, p.Data, nil
+	return b, p.Data
 }
 
 func (p *sshFxpDataPacket) MarshalBinary() ([]byte, error) {

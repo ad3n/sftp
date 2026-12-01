@@ -7,6 +7,8 @@ type (
 	}
 
 	resChanPool chan chan result
+
+	packetPool[P any] chan *P
 )
 
 func newBufPool(depth, bufLen int) *bufPool {
@@ -67,6 +69,26 @@ func (p resChanPool) Get() chan result {
 func (p resChanPool) Put(ch chan result) {
 	select {
 	case p <- ch:
+	default:
+	}
+}
+
+func (p packetPool[P]) Get(value P) *P {
+	select {
+	case packet := <-p:
+		*packet = value
+		return packet
+	default:
+		packet := new(P)
+		*packet = value
+		return packet
+	}
+}
+
+func (p packetPool[P]) Put(packet *P) {
+	*packet = *new(P)
+	select {
+	case p <- packet:
 	default:
 	}
 }

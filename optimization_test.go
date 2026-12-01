@@ -3,8 +3,12 @@ package sftp
 import (
 	"bytes"
 	"context"
+	"encoding"
 	"encoding/binary"
 	"io"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -15,6 +19,15 @@ type (
 		client  *clientConn
 		reply   bool
 		pending []chan<- result
+	}
+
+	transferReplyWriter struct {
+		client *clientConn
+		data   [9]byte
+	}
+
+	packetCapture struct {
+		bytes.Buffer
 	}
 )
 
@@ -33,6 +46,34 @@ func (w *allocationReplyWriter) Write(p []byte) (int, error) {
 }
 
 func (w *allocationReplyWriter) Close() error { return nil }
+
+func (w *transferReplyWriter) Write(p []byte) (int, error) {
+	if len(p) < 9 {
+		return len(p), nil
+	}
+
+	id := binary.BigEndian.Uint32(p[5:9])
+	ch, ok := w.client.getChannel(id)
+	if !ok {
+		return len(p), nil
+	}
+
+	binary.BigEndian.PutUint32(w.data[:4], id)
+	binary.BigEndian.PutUint32(w.data[4:8], sshFxOk)
+	typ := sshFxpStatus
+	if p[4] == sshFxpRead {
+		typ = sshFxpData
+		binary.BigEndian.PutUint32(w.data[4:8], 1)
+		w.data[8] = 0x5a
+	}
+
+	ch <- result{typ: fxp(typ), data: w.data[:]}
+	return len(p), nil
+}
+
+func (*transferReplyWriter) Close() error { return nil }
+
+func (*packetCapture) Close() error { return nil }
 
 func newAllocationClient() (*Client, *allocationReplyWriter) {
 	c := &Client{inflight: make(map[uint32]chan<- result), closed: make(chan struct{}), resPool: newResChanPool(1)}
@@ -53,14 +94,14 @@ func BenchmarkClientRequestChannel(b *testing.B) {
 }
 
 func BenchmarkOrderedPacketsSort(b *testing.B) {
-	packets := make(orderedPackets, 32)
+	packets := make([]orderedResponse, 32)
 	for i := range packets {
-		packets[i] = &orderedResponse{orderid: uint32(32 - i)}
+		packets[i] = orderedResponse{orderid: uint32(32 - i)}
 	}
 
 	b.ReportAllocs()
 	for b.Loop() {
-		packets.Sort()
+		slices.SortFunc(packets, compareResponseOrder)
 		packets[0], packets[31] = packets[31], packets[0]
 	}
 }
@@ -138,10 +179,10 @@ func TestConnReceivePayloadOwnership(t *testing.T) {
 }
 
 func TestOrderedPacketsSortNoAllocations(t *testing.T) {
-	packets := orderedPackets{&orderedResponse{orderid: ^uint32(0)}, &orderedResponse{orderid: 1}, &orderedResponse{orderid: 0}}
+	packets := []orderedResponse{{orderid: ^uint32(0)}, {orderid: 1}, {orderid: 0}}
 	if allocs := testing.AllocsPerRun(1000, func() {
 		packets[0], packets[2] = packets[2], packets[0]
-		packets.Sort()
+		slices.SortFunc(packets, compareResponseOrder)
 	}); allocs != 0 {
 		t.Fatalf("got %g allocations, want zero", allocs)
 	}
@@ -151,4 +192,141 @@ func TestOrderedPacketsSortNoAllocations(t *testing.T) {
 			t.Fatalf("position %d: got %d, want %d", i, packets[i].orderID(), id)
 		}
 	}
+}
+
+func TestConnTransferPacketWireCompatibility(t *testing.T) {
+	wireString := func(s string) []byte {
+		return append(binary.BigEndian.AppendUint32(nil, uint32(len(s))), s...)
+	}
+
+	var got packetCapture
+	c := &conn{WriteCloser: &got}
+	for _, handle := range []string{"", "file", strings.Repeat("x", 1024)} {
+		for _, tc := range []struct {
+			packet encoding.BinaryMarshaler
+			body   []byte
+			id     uint32
+			typ    byte
+		}{
+			{
+				packet: &sshFxpReadPacket{ID: 42, Handle: handle, Offset: 1 << 40, Len: 17},
+				body:   binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint64(wireString(handle), 1<<40), 17),
+				id:     42, typ: sshFxpRead,
+			},
+			{
+				packet: &sshFxpWritePacket{ID: 43, Handle: handle, Offset: 1 << 41, Length: 3, Data: []byte("abc")},
+				body:   append(binary.BigEndian.AppendUint64(wireString(handle), 1<<41), wireString("abc")...),
+				id:     43, typ: sshFxpWrite,
+			},
+			{
+				packet: &sshFxpDataPacket{ID: 44, Length: 3, Data: []byte("def")},
+				body:   wireString("def"),
+				id:     44, typ: sshFxpData,
+			},
+			{
+				packet: &sshFxpStatusPacket{ID: 45, StatusError: StatusError{Code: sshFxFailure, msg: handle, lang: "en"}},
+				body:   append(append(binary.BigEndian.AppendUint32(nil, sshFxFailure), wireString(handle)...), wireString("en")...),
+				id:     45, typ: sshFxpStatus,
+			},
+		} {
+			want := binary.BigEndian.AppendUint32(nil, uint32(5+len(tc.body)))
+			want = append(want, tc.typ)
+			want = binary.BigEndian.AppendUint32(want, tc.id)
+			want = append(want, tc.body...)
+
+			got.Reset()
+			if err := c.sendPacket(tc.packet); err != nil {
+				t.Fatal(err)
+			}
+
+			if !bytes.Equal(got.Bytes(), want) {
+				t.Fatalf("%T with %d-byte handle: got %x, want %x", tc.packet, len(handle), got.Bytes(), want)
+			}
+		}
+	}
+}
+
+func TestConnTransferPacketSendNoAllocations(t *testing.T) {
+	for _, packet := range []encoding.BinaryMarshaler{
+		&sshFxpReadPacket{ID: 1, Handle: "file", Len: 1},
+		&sshFxpWritePacket{ID: 1, Handle: "file", Length: 1, Data: []byte("w")},
+		&sshFxpDataPacket{ID: 1, Length: 1, Data: []byte("r")},
+		&sshFxpStatusPacket{ID: 1},
+	} {
+		var capture packetCapture
+		c := &conn{WriteCloser: &capture}
+		if allocs := testing.AllocsPerRun(1000, func() {
+			capture.Reset()
+			if err := c.sendPacket(packet); err != nil {
+				t.Fatal(err)
+			}
+		}); allocs != 0 {
+			t.Errorf("%T: got %g allocations, want zero", packet, allocs)
+		}
+	}
+}
+
+func TestPacketManagerQueueNoAllocations(t *testing.T) {
+	s := &packetManager{
+		working:   &sync.WaitGroup{},
+		requests:  make(chan orderedRequest, 1),
+		responses: make(chan orderedResponse, 1),
+	}
+	in := orderedRequest{requestPacket: &sshFxpReadPacket{ID: 1}, orderid: 1}
+	out := orderedResponse{responsePacket: &sshFxpDataPacket{ID: 1}, orderid: 1}
+	if allocs := testing.AllocsPerRun(1000, func() {
+		s.incomingPacket(in)
+		<-s.requests
+		s.readyPacket(out)
+		<-s.responses
+	}); allocs != 0 {
+		t.Fatalf("got %g allocations, want zero", allocs)
+	}
+}
+
+func newTransferBenchmarkFile() *File {
+	c, _ := newAllocationClient()
+	c.WriteCloser = &transferReplyWriter{client: &c.clientConn}
+	c.readPackets = make(packetPool[sshFxpReadPacket], 1)
+	c.writePackets = make(packetPool[sshFxpWritePacket], 1)
+	return &File{c: c, handle: "file"}
+}
+
+func TestClientTransferChunkNoAllocations(t *testing.T) {
+	f := newTransferBenchmarkFile()
+	buf := make([]byte, 1)
+	if allocs := testing.AllocsPerRun(1000, func() {
+		if n, err := f.readChunkAt(nil, buf, 0); n != 1 || err != nil || buf[0] != 0x5a {
+			t.Fatalf("read: n=%d, err=%v, data=%x", n, err, buf)
+		}
+
+		if n, err := f.writeChunkAt(nil, buf, 0); n != 1 || err != nil {
+			t.Fatalf("write: n=%d, err=%v", n, err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("got %g allocations, want zero", allocs)
+	}
+}
+
+func BenchmarkClientTransferChunk(b *testing.B) {
+	b.Run("Read", func(b *testing.B) {
+		f := newTransferBenchmarkFile()
+		buf := make([]byte, 1)
+		b.ReportAllocs()
+		for b.Loop() {
+			if n, err := f.readChunkAt(nil, buf, 0); n != 1 || err != nil || buf[0] != 0x5a {
+				b.Fatalf("got n=%d, err=%v, data=%x", n, err, buf)
+			}
+		}
+	})
+	b.Run("Write", func(b *testing.B) {
+		f := newTransferBenchmarkFile()
+		buf := []byte("w")
+		b.ReportAllocs()
+		for b.Loop() {
+			if n, err := f.writeChunkAt(nil, buf, 0); n != 1 || err != nil {
+				b.Fatalf("got n=%d, err=%v", n, err)
+			}
+		}
+	})
 }
