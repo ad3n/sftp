@@ -86,16 +86,19 @@ func NewRequestServer(rwc io.ReadWriteCloser, h Handlers, options ...RequestServ
 	return rs
 }
 
-func (rs *RequestServer) nextRequest(r *Request) string {
+func (rs *RequestServer) reserveRequestHandle(r *Request) {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 
 	rs.handleCount++
-
 	r.handle = strconv.Itoa(rs.handleCount)
-	rs.openRequests[r.handle] = r
+}
 
-	return r.handle
+func (rs *RequestServer) registerRequest(r *Request) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+
+	rs.openRequests[r.handle] = r
 }
 
 func (rs *RequestServer) getRequest(handle string) (*Request, bool) {
@@ -231,18 +234,24 @@ func (rs *RequestServer) packetWorker(ctx context.Context, pktChan chan orderedR
 			}
 		case *sshFxpOpendirPacket:
 			request := requestFromPacket(ctx, pkt, rs.startDirectory)
-			handle := rs.nextRequest(request)
+			rs.reserveRequestHandle(request)
 			rpkt = request.opendir(rs.Handlers, pkt)
 			if _, ok := rpkt.(*sshFxpHandlePacket); !ok {
-				rs.closeRequest(handle)
+				request.close()
+				break
 			}
+
+			rs.registerRequest(request)
 		case *sshFxpOpenPacket:
 			request := requestFromPacket(ctx, pkt, rs.startDirectory)
-			handle := rs.nextRequest(request)
+			rs.reserveRequestHandle(request)
 			rpkt = request.open(rs.Handlers, pkt)
 			if _, ok := rpkt.(*sshFxpHandlePacket); !ok {
-				rs.closeRequest(handle)
+				request.close()
+				break
 			}
+
+			rs.registerRequest(request)
 		case *sshFxpFstatPacket:
 			handle := pkt.getHandle()
 			request, ok := rs.getRequest(handle)

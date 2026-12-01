@@ -638,13 +638,13 @@ func statusFromError(id uint32, err error) *sshFxpStatusPacket {
 		return ret
 	}
 
-	if errors.Is(err, io.EOF) {
-		ret.StatusError.Code = sshFxEOF
+	if e, ok := errors.AsType[fxerr](err); ok {
+		ret.StatusError.Code = uint32(e)
 		return ret
 	}
 
-	if e, ok := errors.AsType[fxerr](err); ok {
-		ret.StatusError.Code = uint32(e)
+	if errors.Is(err, io.EOF) {
+		ret.StatusError.Code = sshFxEOF
 		return ret
 	}
 

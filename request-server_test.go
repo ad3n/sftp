@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"runtime"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -44,6 +45,7 @@ type (
 		mu        sync.Mutex
 		attrFlags FileAttrFlags
 		attrs     *FileStat
+		handle    string
 	}
 )
 
@@ -146,8 +148,11 @@ func TestRequestCache(t *testing.T) {
 	foo := NewRequest("", "foo")
 	foo.ctx, foo.cancelCtx = context.WithCancel(context.Background())
 	bar := NewRequest("", "bar")
-	fh := p.svr.nextRequest(foo)
-	bh := p.svr.nextRequest(bar)
+	p.svr.reserveRequestHandle(foo)
+	p.svr.registerRequest(foo)
+	p.svr.reserveRequestHandle(bar)
+	p.svr.registerRequest(bar)
+	fh, bh := foo.handle, bar.handle
 	assert.Len(t, p.svr.openRequests, 2)
 	_foo, ok := p.svr.getRequest(fh)
 	assert.Equal(t, foo.Method, _foo.Method)
@@ -926,7 +931,8 @@ func TestUncleanDisconnect(t *testing.T) {
 	defer p.Close()
 
 	foo := NewRequest("", "foo")
-	p.svr.nextRequest(foo)
+	p.svr.reserveRequestHandle(foo)
+	p.svr.registerRequest(foo)
 	err := p.cli.conn.Close()
 	require.NoError(t, err)
 
@@ -1016,6 +1022,7 @@ func (fs *rootWithOpenAttrs) Filewrite(r *Request) (io.WriterAt, error) {
 	fs.mu.Lock()
 	fs.attrFlags = r.AttrFlags()
 	fs.attrs = r.Attributes()
+	fs.handle = r.WithContext(r.Context()).handle
 	fs.mu.Unlock()
 	return &memFile{}, nil
 }
@@ -1027,7 +1034,7 @@ func TestRequestOpenAttributes(t *testing.T) {
 	defer p.Close()
 
 	id := p.cli.nextID()
-	typ, _, err := p.cli.sendPacket(context.Background(), nil, &sshFxpOpenPacket{
+	typ, data, err := p.cli.sendPacket(context.Background(), nil, &sshFxpOpenPacket{
 		ID:     id,
 		Path:   "/foo",
 		Pflags: sshFxfWrite | sshFxfCreat | sshFxfTrunc,
@@ -1036,6 +1043,10 @@ func TestRequestOpenAttributes(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, fxp(sshFxpHandle), typ)
+	data, err = unmarshalSID(id, data)
+	require.NoError(t, err)
+	handle, _, err := unmarshalStringSafe(data)
+	require.NoError(t, err)
 
 	root.mu.Lock()
 	defer root.mu.Unlock()
@@ -1044,6 +1055,7 @@ func TestRequestOpenAttributes(t *testing.T) {
 	require.NotNil(t, root.attrs)
 	assert.Equal(t, uint64(1234), root.attrs.Size)
 	assert.Equal(t, uint32(0o640), root.attrs.Mode)
+	assert.Equal(t, handle, root.handle)
 }
 
 func TestCleanPath(t *testing.T) {
@@ -1069,4 +1081,29 @@ func TestCleanPath(t *testing.T) {
 	assert.Equal(t, "/a/b/c",
 		cleanPath(bslash+"a"+bslash+bslash+"b"+bslash+bslash+"c"+bslash))
 	assert.Equal(t, "/C:/a", cleanPath("C:"+bslash+"a"))
+}
+
+// A client can pipeline a READ on the handle it is about to be given, without
+// waiting for the OPEN/OPENDIR reply. That READ must not see the Request before
+// open/opendir has finished setting it up. Run with -race.
+func TestRequestServerPipelinedOpenRead(t *testing.T) {
+	cliConn, svrConn := net.Pipe()
+	server := NewRequestServer(svrConn, InMemHandler())
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- server.Serve() }()
+	go io.Copy(io.Discard, cliConn)
+
+	require.NoError(t, sendPacket(cliConn, &sshFxInitPacket{Version: sftpProtocolVersion}))
+	for i := range uint32(100) {
+		if i%2 == 0 {
+			require.NoError(t, sendPacket(cliConn, &sshFxpOpendirPacket{ID: 2 * i, Path: "/"}))
+		} else {
+			require.NoError(t, sendPacket(cliConn, &sshFxpOpenPacket{ID: 2 * i, Path: "/foo", Pflags: sshFxfRead | sshFxfWrite | sshFxfCreat}))
+		}
+		// handles start at "1", so the i-th OPEN/OPENDIR gets handle i+1
+		require.NoError(t, sendPacket(cliConn, &sshFxpReadPacket{ID: 2*i + 1, Handle: strconv.Itoa(int(i) + 1), Len: 16}))
+	}
+
+	cliConn.Close()
+	<-serveDone
 }
